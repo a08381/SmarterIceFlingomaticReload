@@ -67,6 +67,10 @@ if detect_range ~= 1 then
 end
 
 local activate_delay_mode = GetModConfigData("activate_delay_mode")
+local irrigate_farm_soil = GetModConfigData("irrigate_farm_soil")
+if irrigate_farm_soil == nil then
+    irrigate_farm_soil = true
+end
 
 ----------------------------------------------------------------------
 --------------------- compatiblize other mods ------------------------
@@ -214,6 +218,17 @@ local TURN_ON_DELAY = nil
 local DELAYMODETAG = { "TriggerDelayMode" }
 local delayTriggerDetectRange = 5
 
+local FARM_PLANT_MUST_TAGS = { "farm_plant" }
+local FARM_PLANT_NOTAGS = { "FX", "NOCLICK", "DECOR", "INLIMBO", "burnt", "weed", "farm_plant_killjoy", "waxedplant" }
+local DEFAULT_NONEMERGENCY_FIREONLY_TAGS = { "fire", "smolder" }
+local TILE_IRRIGATION_COOLDOWN = 4 -- 高于 1.2s 光速弹道与休眠延迟(1~2s)，防止单块耕地连发
+
+local FASTBALL_VANILLA_RANGE = 15
+local FASTBALL_VANILLA_RANGE_SQ = FASTBALL_VANILLA_RANGE * FASTBALL_VANILLA_RANGE
+local FASTBALL_FLIGHT_FRAMES = 36 -- 36 * FRAMES = 1.2s (< 2s 去重冷却，恒定弧顶 ~5.96)
+local FASTBALL_GRAVITY = 25
+local FASTBALL_LAUNCH_Y = 2.5 -- prefabs/waterprojectiles.lua snowball_fn 默认 launchoffset.y
+
 local fd_refs_initialized = false
 local function InitFireDetectorRefs()
     if fd_refs_initialized then
@@ -298,6 +313,138 @@ local function SafeRegisterDetectedItem(inst, self, target)
     self.detectedItems[target] = inst:DoTaskInTime(2, OnDetectedItemTimeOut, self, target)
 end
 
+local function OnIrrigatedTileTimeOut(inst, self, tile_key)
+    if self.irrigatedTiles ~= nil then
+        self.irrigatedTiles[tile_key] = nil
+    end
+end
+
+local function RegisterIrrigatedTile(inst, self, tile_key)
+    if self.irrigatedTiles == nil then
+        self.irrigatedTiles = {}
+    end
+    if self.irrigatedTiles[tile_key] ~= nil then
+        self.irrigatedTiles[tile_key]:Cancel()
+    end
+    self.irrigatedTiles[tile_key] = inst:DoTaskInTime(TILE_IRRIGATION_COOLDOWN, OnIrrigatedTileTimeOut, self, tile_key)
+end
+
+local function IsGrowingFarmCrop(ent)
+    if ent == nil or not ent:IsValid() then
+        return false
+    end
+    if ent.components == nil or ent.components.farmsoildrinker == nil then
+        return false
+    end
+    -- 已成熟（full/oversized）与已腐烂（rotten）均有 pickable 组件，无需再浇水
+    if ent.components.pickable ~= nil then
+        return false
+    end
+    if ent:HasTag("weed") or ent:HasTag("farm_plant_killjoy") or ent:HasTag("waxedplant") then
+        return false
+    end
+    if ent.components.growable ~= nil and ent.components.growable.GetCurrentStageData ~= nil then
+        local stage_data = ent.components.growable:GetCurrentStageData()
+        if stage_data ~= nil and (stage_data.name == "full" or stage_data.name == "rotten") then
+            return false
+        end
+    end
+    return true
+end
+
+local function FindDryFarmTileTarget(inst, self)
+    if not irrigate_farm_soil or self.fireOnly or inst:GetCurrentPlatform() ~= nil then
+        return nil
+    end
+    if _G.TheWorld == nil or _G.TheWorld.Map == nil or _G.TheWorld.components == nil then
+        return nil
+    end
+    if _G.TheWorld.state ~= nil and _G.TheWorld.state.israining then
+        return nil
+    end
+    local farming_manager = _G.TheWorld.components.farming_manager
+    if farming_manager == nil then
+        return nil
+    end
+
+    local x, y, z = inst.Transform:GetWorldPosition()
+    local ents = _G.TheSim:FindEntities(x, y, z, self.range, FARM_PLANT_MUST_TAGS, FARM_PLANT_NOTAGS)
+    if ents == nil or #ents == 0 then
+        return nil
+    end
+
+    local world_map = _G.TheWorld.Map
+    local farm_tile_id = _G.WORLD_TILES ~= nil and _G.WORLD_TILES.FARMING_SOIL or nil
+    local range_sq = self.range * self.range
+    local checked_tiles = {}
+
+    for _, v in ipairs(ents) do
+        if IsGrowingFarmCrop(v) then
+            local ex, ey, ez = v.Transform:GetWorldPosition()
+            local tx, ty = world_map:GetTileCoordsAtPoint(ex, ey, ez)
+            if tx ~= nil and ty ~= nil then
+                local tile_key = tx .. ":" .. ty
+                if not checked_tiles[tile_key] then
+                    checked_tiles[tile_key] = true
+                    if (self.irrigatedTiles == nil or self.irrigatedTiles[tile_key] == nil)
+                        and (farm_tile_id == nil or world_map:GetTileAtPoint(ex, ey, ez) == farm_tile_id)
+                        and not farming_manager:IsSoilMoistAtPoint(ex, ey, ez)
+                    then
+                        local cx, cy, cz = world_map:GetTileCenterPoint(tx, ty)
+                        local target_pos
+                        if cx ~= nil and cz ~= nil then
+                            local dx = cx - x
+                            local dz = cz - z
+                            if dx * dx + dz * dz <= range_sq then
+                                target_pos = _G.Vector3(cx, 0, cz)
+                            end
+                        end
+                        if target_pos == nil then
+                            target_pos = _G.Vector3(ex, 0, ez)
+                        end
+                        return v, target_pos, tile_key
+                    end
+                end
+            end
+        end
+    end
+
+    return nil
+end
+
+local function HookWateryProtectionSoilMoisture(inst, only_from_firesuppressor)
+    if not irrigate_farm_soil or inst == nil or inst.components == nil or inst.components.wateryprotection == nil then
+        return
+    end
+    local wp = inst.components.wateryprotection
+    if wp._smarter_flingomatic_soil_hooked then
+        return
+    end
+    wp._smarter_flingomatic_soil_hooked = true
+
+    local old_onspread = wp.onspreadprotectionfn
+    wp.onspreadprotectionfn = function(source, x, y, z)
+        if old_onspread ~= nil then
+            old_onspread(source, x, y, z)
+        end
+        if only_from_firesuppressor then
+            local cp = source ~= nil and source.components ~= nil and source.components.complexprojectile or nil
+            if cp == nil or cp.attacker == nil or cp.attacker.prefab ~= "firesuppressor" then
+                return
+            end
+        end
+        -- 仅在原版或其他模组未设置 addwetness 时补耕地湿度，避免重复加湿，且不打湿玩家/物品/生物
+        if (wp.addwetness == nil or wp.addwetness == 0)
+            and _G.TheWorld ~= nil
+            and _G.TheWorld.components ~= nil
+            and _G.TheWorld.components.farming_manager ~= nil
+        then
+            local water_amount = _G.TUNING.WATERINGCAN_WATER_AMOUNT or 25
+            _G.TheWorld.components.farming_manager:AddSoilMoistureAtPoint(x, y, z, water_amount)
+        end
+    end
+end
+
 local function SafeOnEndEmergency(inst, self)
     if VanillaOnEndEmergency ~= nil then
         return VanillaOnEndEmergency(inst, self)
@@ -315,16 +462,41 @@ local function LaunchProjectile(inst, targetpos)
     local projectile = _G.SpawnPrefab("snowball")
     projectile.Transform:SetPosition(x, y, z)
 
-    -- V2C: scale the launch speed based on distance
-    --      because 15 does not reach our max range.
+    local cp = projectile.components.complexprojectile
+    if cp == nil then
+        return
+    end
+
     local dx = targetpos.x - x
     local dz = targetpos.z - z
     local rangesq = dx * dx + dz * dz
-    local maxrange = _G.TUNING.FIRE_DETECTOR_RANGE
-    local speed = easing.linear(rangesq, maxrange, 3, maxrange * maxrange)
-    projectile.components.complexprojectile:SetHorizontalSpeed(speed)
-    projectile.components.complexprojectile:SetGravity(-25)
-    projectile.components.complexprojectile:Launch(targetpos, inst, inst)
+
+    if rangesq <= FASTBALL_VANILLA_RANGE_SQ then
+        -- 15 格内 100% 保留原版高抛弹道
+        local speed = easing.linear(rangesq, 15, 3, FASTBALL_VANILLA_RANGE_SQ)
+        cp.usehigharc = true
+        cp:SetHorizontalSpeed(speed)
+        cp:SetGravity(-FASTBALL_GRAVITY)
+        cp:Launch(targetpos, inst, inst)
+    else
+        -- 15 格以上锁定 36 帧（1.2s）光速弹道，保持弧顶 ~5.96 不出镜头
+        local frames = FASTBALL_FLIGHT_FRAMES
+        local flight_time = frames * _G.FRAMES
+        local g = FASTBALL_GRAVITY
+        local launch_y = y + ((cp.launchoffset ~= nil and cp.launchoffset.y) or FASTBALL_LAUNCH_Y)
+        local dist = math.sqrt(rangesq)
+        local vx = dist / flight_time
+        local vy = 0.5 * g * flight_time - launch_y / flight_time
+        local speed = math.sqrt(vx * vx + vy * vy)
+        local d_crit = flight_time * math.sqrt(math.max(0, vy * (g * flight_time - vy)))
+
+        cp.usehigharc = (dist <= d_crit)
+        cp:SetHorizontalSpeed(speed)
+        cp:SetGravity(-g)
+        cp:Launch(targetpos, inst, inst)
+        -- 抵消 ComplexProjectile:OnUpdate 前向欧拉 1 帧过冲，确保远距离精准落地
+        cp:SetGravity(-g * frames / (frames - 1))
+    end
 end
 
 local function onbuilt(inst)
@@ -360,6 +532,64 @@ local function CheckTargetScoreEmergency(target)
         return 7 -- Withered but can be rejuvenated
     end
     return 0
+end
+
+local function CheckTargetScoreActive(target)
+    if not target:IsValid() then
+        return 0
+    elseif target.components.burnable ~= nil then
+        if target.components.burnable:IsBurning() then
+            return 10, true -- Burning, highest priority so no need to keep testing others
+        elseif target.components.burnable:IsSmoldering() then
+            return 9 -- Smoldering
+        end
+    end
+    if target.components.witherable == nil or target.components.witherable:IsProtected() then
+        return 0
+    elseif target.components.witherable:CanWither() then
+        return 8 -- Withering
+    elseif target.components.witherable:CanRejuvenate() then
+        return 7 -- Withered but can be rejuvenated
+    end
+    return 0
+end
+
+local function LookForFiresAndFirestartersWithIrrigation(inst, self, force)
+    if not force and inst.sg ~= nil and inst.sg:HasStateTag("busy") then
+        return
+    end
+    local x, y, z = inst.Transform:GetWorldPosition()
+    local ents = _G.TheSim:FindEntities(x, y, z, self.range, nil, NOTAGS, (self.fireOnly and DEFAULT_NONEMERGENCY_FIREONLY_TAGS) or NONEMERGENCYTAGS)
+    local target = nil
+    local targetscore = 0
+    for _, v in ipairs(ents) do
+        if not self.detectedItems[v] then
+            local score, force_hit = CheckTargetScoreActive(v)
+            if force_hit then
+                target = v
+                break
+            elseif score > targetscore then
+                targetscore = score
+                target = v
+            end
+        end
+    end
+    if target ~= nil then
+        SafeRegisterDetectedItem(inst, self, target)
+        if self.onfindfire ~= nil then
+            self.onfindfire(inst, target:GetPosition())
+        end
+        return
+    end
+
+    -- 仅在无明火/冒烟/枯萎目标时，才主动灌溉干涸耕地（救火优先级始终最高）
+    local crop, target_pos, tile_key = FindDryFarmTileTarget(inst, self)
+    if crop ~= nil and target_pos ~= nil and tile_key ~= nil then
+        RegisterIrrigatedTile(inst, self, tile_key)
+        if self.onfindfire ~= nil then
+            self.onfindfire(inst, target_pos)
+        end
+    end
 end
 
 local BOAT_FIRE_TAGS = { "fire", "smolder" }
@@ -399,23 +629,32 @@ local function DetectFireEmergency(inst, self)
         end
     end
 
-    return target
+    if target ~= nil then
+        return target, nil, nil
+    end
+
+    -- 无火情与枯萎时，最低优先级回退至干涸耕地检测
+    return FindDryFarmTileTarget(inst, self)
 end
 
 local function LookForFireEmergencies(inst, self, force)
     if not force and inst.sg ~= nil and inst.sg:HasStateTag("busy") then
         return
     end
-    local target = DetectFireEmergency(inst, self)
+    local target, target_pos, tile_key = DetectFireEmergency(inst, self)
     if target ~= nil then
-        SafeRegisterDetectedItem(inst, self, target)
+        if tile_key ~= nil then
+            RegisterIrrigatedTile(inst, self, tile_key)
+        else
+            SafeRegisterDetectedItem(inst, self, target)
+        end
         if self.emergencyShutdownTask ~= nil then
             self.emergencyShutdownTask:Cancel()
             self.emergencyShutdownTask = nil
             self.emergencyShutdownTime = nil
         end
         if self.onfindfire ~= nil then
-            self.onfindfire(inst, target:GetPosition())
+            self.onfindfire(inst, target_pos or target:GetPosition())
         end
     elseif self.emergencyShutdownTask == nil then
         self.emergencyShutdownTask = inst:DoTaskInTime(self.emergencyShutdownPeriod, SafeOnEndEmergency, self)
@@ -551,6 +790,9 @@ local function OnDetectEmergencyTargets(inst, self)
             end
         end
     end
+    if firecount == 0 and FindDryFarmTileTarget(inst, self) ~= nil then
+        firecount = firecount + 1
+    end
     if firecount >= self.emergencyLevelFireThreshold and self.emergencyBurnt ~= nil then
         if self.emergencyLevel < math.min(1, self.emergencyLevelMax) then
             table.insert(self.emergencyBurnt, 0)
@@ -577,6 +819,32 @@ local function PatchFireDetectorInstance(self, inst)
     self.activate_delay_mode = activate_delay_mode
     self.delayModeDetectRange = delayTriggerDetectRange
     self.trapTarget = nil
+    self.irrigatedTiles = {}
+
+    local old_OnRemoveFromEntity = self.OnRemoveFromEntity
+    function self:OnRemoveFromEntity()
+        if self.irrigatedTiles ~= nil then
+            for k, task in pairs(self.irrigatedTiles) do
+                task:Cancel()
+                self.irrigatedTiles[k] = nil
+            end
+        end
+        if old_OnRemoveFromEntity ~= nil then
+            old_OnRemoveFromEntity(self)
+        end
+    end
+
+    if irrigate_farm_soil then
+        function self:Activate(randomizedStartTime)
+            SafeCancel(self.inst, self)
+            self.detectTask = self.inst:DoPeriodicTask(
+                self.detectPeriod,
+                LookForFiresAndFirestartersWithIrrigation,
+                randomizedStartTime and TURN_ON_DELAY + math.random() * self.detectPeriod or TURN_ON_DELAY,
+                self
+            )
+        end
+    end
 
     -- 仅在雪球机组件实例上覆写实例方法，零污染 FireDetector 类原型，不误伤其他消防实体
     function self:ActivateEmergencyMode(randomizedStartTime)
@@ -630,15 +898,19 @@ local function PatchFireDetectorInstance(self, inst)
         if self.detectTask ~= nil then
             if self.emergency then
                 LookForFireEmergencies(self.inst, self, true)
+            elseif irrigate_farm_soil and self.emergencyBurnt == nil then
+                LookForFiresAndFirestartersWithIrrigation(self.inst, self, true)
             elseif old_DetectFire ~= nil then
                 old_DetectFire(self)
             end
         end
     end
 
-    -- 若有其他先加载的 PostInit 已提前令雪球机进入待机警戒模式，则切换到新版周期任务
+    -- 若有其他先加载的 PostInit 已提前令雪球机进入待机警戒或常规开机模式，则切换到新版周期任务
     if self.emergencyBurnt ~= nil and not self.emergency and self.detectTask ~= nil then
         self:ActivateEmergencyMode(_G.POPULATING)
+    elseif irrigate_farm_soil and self.emergencyBurnt == nil and not self.emergency and self.detectTask ~= nil then
+        self:Activate(_G.POPULATING)
     end
 end
 
@@ -693,6 +965,10 @@ local function AddFiresuppressorFn(inst)
         if detect_range ~= 1 then
             inst.LaunchProjectile = LaunchProjectile
         end
+
+        if irrigate_farm_soil then
+            HookWateryProtectionSoilMoisture(inst, false)
+        end
     end
 
     if detect_range ~= 1
@@ -730,6 +1006,15 @@ end
 AddComponentPostInit("firedetector", AddFireDetectorFn)
 AddPrefabPostInit("firesuppressor", AddFiresuppressorFn)
 AddPrefabPostInit("trap", AddTagToTrap)
+
+if irrigate_farm_soil then
+    AddPrefabPostInit("snowball", function(inst)
+        if not _G.TheWorld.ismastersim then
+            return
+        end
+        HookWateryProtectionSoilMoisture(inst, true)
+    end)
+end
 
 if detect_range ~= 1 then
     AddPrefabPostInit("firesuppressor_placer", function(inst)
