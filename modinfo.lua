@@ -18,7 +18,7 @@ all_clients_require_mod = true
 client_only_mod = false
 server_only_mod = false
 
-priority = -1000
+priority = -10
 
 icon_atlas = "modicon.xml"
 icon = "modicon.tex"
@@ -111,8 +111,8 @@ configuration_options = isCh and
         label = "Fuel Container",
         hover = "Add a fuel box. Automatically consumes fuel from this box to refill itself when the it is inactive. Inserting a Iridescent Gem removes the need for fuel.",
         options =   {
-                        {description = "开启", data = true, hover = ""},
-                        {description = "关闭", data = false, hover = ""},
+                        {description = "Enable", data = true, hover = ""},
+                        {description = "Disable", data = false, hover = ""},
                     },
         default = true,
     },
