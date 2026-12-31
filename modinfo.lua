@@ -3,7 +3,7 @@ local isCh = locale == "zh" or locale == "zhr" -- True: CH
 name = isCh and "智能雪球机[Reload]" or "Smarter Ice Flingomatic[Reload]"
 forumthread = ""
 author = "ShadniW Reloaded from D_BL"
-version = "1.6.9"
+version = "1.6.10"
 description = isCh and "当前版本："..version.."\n\n现在灭火器在关闭状态下也能检测火情、冒烟和枯萎，且不会扑灭火堆（理论上包括其他大部分mod中的火堆）。\n同时放在船上的灭火器关闭状态下不会自动浇水，可以正常制作永冻机\n同时也能刷肉，只需将一个「抓兔子用的陷阱」放在刷肉的灭火器旁边即可。\n更多相关信息请详见模组设置页和模组详情页。\n\n如果需要兼容其他模组，请在评论区提供对应模组的「完整名字」或者「模组ID」或者「模组链接」。" or "Current Version: "..version.."\n\nNow flingomatic can detect 'fire', 'smolder', 'withered' when off as well, and will also ignore campfires(including most other mods' campfires theoretically).\nand it will not detect 'withered' when it has been closed on boat to make it available to freeze some enemies.\nAdditionally, it can do meat-farming as well. All you need to do is just putting a 'trap'(for rabbit) next to the target flingomatic.\nMore information in Setting Menu and Workshop Description.\n\nIf you want other mods to be included in the 'Mod Compatible List', please show me the 'FULL NAME' or 'MOD ID' or 'MOD LINK' of the target mod in the comment."
 folder_name = folder_name or "workshop-"
 if not folder_name:find("workshop-") then

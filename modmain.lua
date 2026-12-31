@@ -507,8 +507,51 @@ local function onbuilt(inst)
     end
 end
 
+local function TryReactivateEmergencyMode(inst)
+    if inst == nil or inst._smarter_flingomatic_removing or not inst:IsValid()
+        or inst:HasTag("burnt") or inst:IsInLimbo()
+    then
+        return
+    end
+    local machine = inst.components.machine
+    local fueled = inst.components.fueled
+    local firedetector = inst.components.firedetector
+    if machine == nil or fueled == nil or firedetector == nil then
+        return
+    end
+    if machine:IsOn() or inst.on then
+        return
+    end
+    if fueled:IsEmpty() or inst:HasTag("fueldepleted") then
+        return
+    end
+    if firedetector.detectTask == nil and not firedetector:IsEmergency() then
+        firedetector:ActivateEmergencyMode(_G.POPULATING)
+    end
+end
+
+local function TryRefillFromContainer(inst)
+    if inst == nil or inst._smarter_flingomatic_removing or not inst:IsValid()
+        or inst:HasTag("burnt") or inst:IsInLimbo()
+    then
+        return 0
+    end
+    local machine = inst.components.machine
+    local fueled = inst.components.fueled
+    if machine == nil or fueled == nil or machine:IsOn() or inst.on then
+        return 0
+    end
+    local fuel_added = AddFuel(inst)
+    if fuel_added > 0 then
+        fueled:DoDelta(fuel_added)
+    end
+    TryReactivateEmergencyMode(inst)
+    return fuel_added
+end
+
 local function OnAddFuel(inst)
     inst.SoundEmitter:PlaySound("dontstarve_DLC001/common/machine_fuel")
+    TryReactivateEmergencyMode(inst)
 end
 
 local function CheckTargetScoreEmergency(target)
@@ -921,6 +964,7 @@ end
 
 local function OnClose(inst)
     inst.SoundEmitter:PlaySound("dontstarve/wilson/chest_close")
+    TryRefillFromContainer(inst)
 end
 
 local helper_scale_patched = false
@@ -930,10 +974,19 @@ local function AddFiresuppressorFn(inst)
         PatchFireDetectorInstance(inst.components.firedetector, inst)
 
         inst:ListenForEvent("onbuilt", onbuilt)
+        inst:ListenForEvent("onremove", function(target)
+            target._smarter_flingomatic_removing = true
+        end)
 
         if inst.components.fueled ~= nil then
             inst.components.fueled:SetTakeFuelFn(OnAddFuel)
         end
+
+        inst:ListenForEvent("onfueldsectionchanged", function(target, data)
+            if data ~= nil and data.newsection ~= nil and data.newsection > 0 then
+                TryReactivateEmergencyMode(target)
+            end
+        end)
 
         if fuel_inv_enabled and inst.components.container == nil then
             inst:AddComponent("container")
@@ -944,10 +997,7 @@ local function AddFiresuppressorFn(inst)
             inst.components.container.skipopensnd = true
 
             inst:ListenForEvent("machineturnedoff", function(target)
-                local fuel_added = AddFuel(target)
-                if fuel_added > 0 and target.components.fueled ~= nil then
-                    target.components.fueled:DoDelta(fuel_added)
-                end
+                TryRefillFromContainer(target)
             end)
 
             if inst.components.workable ~= nil then
@@ -1023,13 +1073,22 @@ if detect_range ~= 1 then
 
         if inst.components.placer ~= nil and inst.components.placer.linked ~= nil then
             local s = 1 / PLACER_SCALE
+            local scaled = false
             for _, v in ipairs(inst.components.placer.linked) do
-                if v ~= nil and v:IsValid() and v.AnimState ~= nil
-                    and v.entity:GetParent() == inst.entity
-                    and v.AnimState:GetBuild() == "firefighter"
+                if v ~= nil and v:IsValid() and v.Transform ~= nil and v.AnimState ~= nil
+                    and v.entity:GetParent() == inst
+                    and (v.AnimState:IsCurrentAnimation("idle_off")
+                        or (v.AnimState.GetBuild ~= nil and v.AnimState:GetBuild() == "firefighter"))
                 then
                     v.Transform:SetScale(s, s, s)
+                    scaled = true
                     break
+                end
+            end
+            if not scaled then
+                local v = inst.components.placer.linked[1]
+                if v ~= nil and v:IsValid() and v.Transform ~= nil and v.entity:GetParent() == inst then
+                    v.Transform:SetScale(s, s, s)
                 end
             end
         end
