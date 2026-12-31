@@ -1,4 +1,5 @@
 local _G = GLOBAL
+local call = _G.pcall
 local debug = _G.debug
 local easing = require("easing")
 
@@ -236,7 +237,7 @@ local function InitFireDetectorRefs()
     end
     fd_refs_initialized = true
 
-    local ok, FireDetector = pcall(_G.require, "components/firedetector")
+    local ok, FireDetector = call(_G.require, "components/firedetector")
     if ok and type(FireDetector) == "table" then
         NOTAGS = getval(FireDetector.ActivateEmergencyMode, "OnDetectEmergencyTargets.NOTAGS")
             or getval(FireDetector.Activate, "LookForFiresAndFirestarters.NOTAGS")
